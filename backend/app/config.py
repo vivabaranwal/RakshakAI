@@ -22,6 +22,9 @@ DATABASE_URL = _db_url or f"sqlite:///{os.path.join(BASE_DIR, 'rakshak.db')}"
 # --- LLM ---------------------------------------------------------------
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+# Hard ceiling on any single LLM call. Without this the SDK can hang far longer
+# than a client is willing to wait, and the request never resolves either way.
+LLM_TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT_SECONDS", "60"))
 
 # --- CORS --------------------------------------------------------------
 # Comma-separated list of allowed origins. "*" only if explicitly set.

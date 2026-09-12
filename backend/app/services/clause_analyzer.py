@@ -1,9 +1,10 @@
 """LLM-backed clause analysis grounded in Indian law."""
+import asyncio
 import json
 import logging
 from groq import AsyncGroq
 
-from ..config import GROQ_API_KEY, GROQ_MODEL
+from ..config import GROQ_API_KEY, GROQ_MODEL, LLM_TIMEOUT_SECONDS
 from .indian_law import build_system_prompt
 
 logger = logging.getLogger(__name__)
@@ -27,7 +28,16 @@ VALID_TYPES = {
 
 
 class AnalysisError(Exception):
-    """Raised when analysis cannot be completed. Caller marks the doc FAILED."""
+    """
+    Raised when analysis cannot be completed. Caller marks the doc FAILED.
+
+    `code` mirrors the API error taxonomy so the reason survives into the
+    document row, letting the client tell a timeout apart from a bad response.
+    """
+
+    def __init__(self, message: str, code: str = "ANALYSIS_FAILED"):
+        super().__init__(message)
+        self.code = code
 
 
 def _severity_for(score: int) -> str:
@@ -61,7 +71,8 @@ async def analyze_contract_clauses(text_blocks: list, mode: str = "Personal") ->
     if not GROQ_API_KEY:
         raise AnalysisError(
             "GROQ_API_KEY is not configured on the server. "
-            "Set it in the backend environment to enable analysis."
+            "Set it in the backend environment to enable analysis.",
+            code="LLM_NOT_CONFIGURED",
         )
 
     candidates = _select_blocks(text_blocks)
@@ -69,7 +80,8 @@ async def analyze_contract_clauses(text_blocks: list, mode: str = "Personal") ->
         # A scanned/image PDF yields no extractable text.
         raise AnalysisError(
             "No readable text found in this PDF. It may be a scanned image — "
-            "please upload a text-based PDF."
+            "please upload a text-based PDF.",
+            code="UNREADABLE_PDF",
         )
 
     indexed_text = "\n\n".join(
@@ -77,23 +89,57 @@ async def analyze_contract_clauses(text_blocks: list, mode: str = "Personal") ->
     )
 
     try:
-        client = AsyncGroq(api_key=GROQ_API_KEY)
-        response = await client.chat.completions.create(
-            model=GROQ_MODEL,
-            messages=[
-                {"role": "system", "content": build_system_prompt(mode)},
-                {"role": "user", "content": indexed_text},
-            ],
-            response_format={"type": "json_object"},
-            temperature=0.1,
+        client = AsyncGroq(api_key=GROQ_API_KEY, timeout=LLM_TIMEOUT_SECONDS)
+        response = await asyncio.wait_for(
+            client.chat.completions.create(
+                model=GROQ_MODEL,
+                messages=[
+                    {"role": "system", "content": build_system_prompt(mode)},
+                    {"role": "user", "content": indexed_text},
+                ],
+                response_format={"type": "json_object"},
+                temperature=0.1,
+            ),
+            timeout=LLM_TIMEOUT_SECONDS,
         )
-        parsed = json.loads(response.choices[0].message.content)
-    except json.JSONDecodeError as exc:
-        logger.exception("LLM returned non-JSON output")
-        raise AnalysisError("The AI returned an unreadable response. Please try again.") from exc
+    except (asyncio.TimeoutError, TimeoutError) as exc:
+        logger.warning("Groq API call timed out after %ss", LLM_TIMEOUT_SECONDS)
+        raise AnalysisError(
+            "The analysis service took too long to respond. Please try again.",
+            code="LLM_TIMEOUT",
+        ) from exc
     except Exception as exc:
+        # Don't interpolate the upstream error into a user-facing string; it can
+        # carry request ids or key fragments. The traceback goes to the log.
         logger.exception("Groq API call failed")
-        raise AnalysisError(f"Could not reach the analysis service: {exc}") from exc
+        raise AnalysisError(
+            "Could not reach the analysis service. Please try again shortly.",
+            code="LLM_UNAVAILABLE",
+        ) from exc
+
+    # Parsing is separate from the call so a malformed body is reported as a bad
+    # response rather than an unreachable service.
+    try:
+        parsed = json.loads(response.choices[0].message.content)
+    except (json.JSONDecodeError, TypeError) as exc:
+        logger.exception("LLM returned non-JSON output")
+        raise AnalysisError(
+            "The AI returned an unreadable response. Please try again.",
+            code="LLM_BAD_RESPONSE",
+        ) from exc
+    except (AttributeError, IndexError) as exc:
+        logger.exception("LLM response had an unexpected shape")
+        raise AnalysisError(
+            "The AI returned an unexpected response. Please try again.",
+            code="LLM_BAD_RESPONSE",
+        ) from exc
+
+    if not isinstance(parsed, dict):
+        # Valid JSON, wrong type — e.g. a bare list or string.
+        raise AnalysisError(
+            "The AI returned an unexpected response. Please try again.",
+            code="LLM_BAD_RESPONSE",
+        )
 
     flagged = []
     for item in parsed.get("clauses", []):

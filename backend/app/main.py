@@ -1,12 +1,15 @@
+import asyncio
 import logging
 import os
 import uuid
 
 from fastapi import (
-    FastAPI, UploadFile, File, Form, BackgroundTasks, Depends, HTTPException
+    FastAPI, Request, UploadFile, File, Form, BackgroundTasks, Depends,
+    HTTPException, status,
 )
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text, inspect as sa_inspect
 from sqlalchemy.orm import Session
@@ -14,8 +17,8 @@ from groq import AsyncGroq
 
 from . import models
 from .config import (
-    ALLOWED_ORIGINS, GROQ_API_KEY, GROQ_MODEL, MAX_UPLOAD_BYTES,
-    UPLOAD_DIR, VALID_MODES,
+    ALLOWED_ORIGINS, GROQ_API_KEY, GROQ_MODEL, LLM_TIMEOUT_SECONDS,
+    MAX_UPLOAD_BYTES, UPLOAD_DIR, VALID_MODES,
 )
 from .database import engine, get_db, SessionLocal
 from .services.clause_analyzer import analyze_contract_clauses, AnalysisError
@@ -83,6 +86,98 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# --- Structured error responses --------------------------------------------
+# Every failure leaves the API in the same shape, so the frontend can branch on
+# a stable `error.code` instead of pattern-matching prose that may be reworded:
+#
+#   {"error": {"code": "INVALID_PDF", "message": "...", "status": 400}}
+
+
+class ErrorCode:
+    """Stable machine-readable codes. The message may change; these must not."""
+
+    INVALID_MODE = "INVALID_MODE"
+    INVALID_FILE_TYPE = "INVALID_FILE_TYPE"
+    EMPTY_FILE = "EMPTY_FILE"
+    FILE_TOO_LARGE = "FILE_TOO_LARGE"
+    INVALID_PDF = "INVALID_PDF"
+    UNREADABLE_PDF = "UNREADABLE_PDF"
+    DOCUMENT_NOT_FOUND = "DOCUMENT_NOT_FOUND"
+    FILE_NOT_FOUND = "FILE_NOT_FOUND"
+    STORAGE_ERROR = "STORAGE_ERROR"
+    LLM_UNAVAILABLE = "LLM_UNAVAILABLE"
+    LLM_TIMEOUT = "LLM_TIMEOUT"
+    LLM_NOT_CONFIGURED = "LLM_NOT_CONFIGURED"
+    VALIDATION_ERROR = "VALIDATION_ERROR"
+    INTERNAL_ERROR = "INTERNAL_ERROR"
+
+
+class ApiError(HTTPException):
+    """An HTTPException that also carries a stable error code."""
+
+    def __init__(self, status_code: int, code: str, message: str):
+        super().__init__(status_code=status_code, detail=message)
+        self.code = code
+
+
+def _error_body(code: str, message: str, status_code: int) -> dict:
+    return {"error": {"code": code, "message": message, "status": status_code}}
+
+
+@app.exception_handler(ApiError)
+async def api_error_handler(request: Request, exc: ApiError):
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=_error_body(exc.code, exc.detail, exc.status_code),
+    )
+
+
+@app.exception_handler(HTTPException)
+async def http_exception_handler(request: Request, exc: HTTPException):
+    """Give plain HTTPExceptions (and FastAPI's own 404/405) the same envelope."""
+    fallback = {
+        400: ErrorCode.VALIDATION_ERROR,
+        404: ErrorCode.DOCUMENT_NOT_FOUND,
+        413: ErrorCode.FILE_TOO_LARGE,
+        422: ErrorCode.UNREADABLE_PDF,
+        502: ErrorCode.LLM_UNAVAILABLE,
+        503: ErrorCode.LLM_NOT_CONFIGURED,
+        504: ErrorCode.LLM_TIMEOUT,
+    }.get(exc.status_code, ErrorCode.INTERNAL_ERROR)
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=_error_body(fallback, str(exc.detail), exc.status_code),
+        headers=getattr(exc, "headers", None),
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    """Pydantic/form validation failures, in the same envelope as everything else."""
+    first = exc.errors()[0] if exc.errors() else {}
+    field = ".".join(str(p) for p in first.get("loc", []) if p != "body")
+    message = first.get("msg", "Request validation failed.")
+    if field:
+        message = f"{field}: {message}"
+    return JSONResponse(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        content=_error_body(ErrorCode.VALIDATION_ERROR, message, 422),
+    )
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    """Last resort: log the traceback, never leak internals to the client."""
+    logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+    return JSONResponse(
+        status_code=500,
+        content=_error_body(
+            ErrorCode.INTERNAL_ERROR,
+            "An unexpected server error occurred. Please try again.",
+            500,
+        ),
+    )
+
 
 def _resolve_upload(stored_name: str) -> str:
     """
@@ -98,6 +193,37 @@ def _resolve_upload(stored_name: str) -> str:
     if os.path.commonpath([candidate, UPLOAD_DIR]) != UPLOAD_DIR:
         return ""
     return candidate
+
+
+def _probe_pdf(contents: bytes) -> list:
+    """
+    Open the uploaded bytes with PyMuPDF before accepting the upload.
+
+    Analysis itself runs in a background task, which cannot return an HTTP
+    status. Probing here lets a corrupted, encrypted or image-only PDF fail
+    with a 422 the client can act on, instead of a 202 followed by a FAILED
+    poll several seconds later.
+
+    Returns the extracted blocks (so the caller can tell "opened but empty"
+    apart from "could not open"); raises PdfReadError if unreadable.
+    """
+    tmp_path = os.path.join(UPLOAD_DIR, f".probe_{uuid.uuid4().hex}.pdf")
+    try:
+        with open(tmp_path, "wb") as fh:
+            fh.write(contents)
+        return extract_text_with_bounding_boxes(tmp_path)
+    except OSError as exc:
+        # Can't write scratch space — a storage problem, not a bad PDF.
+        logger.exception("Could not write probe file")
+        raise ApiError(
+            500, ErrorCode.STORAGE_ERROR,
+            "The document could not be saved on the server. Please try again.",
+        ) from exc
+    finally:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
 
 
 async def process_document_task(doc_id: int, file_path: str, mode: str):
@@ -134,9 +260,15 @@ async def process_document_task(doc_id: int, file_path: str, mode: str):
         db.commit()
         logger.info("Document %s analysed: %s clause(s)", doc_id, len(result.get("clauses", [])))
 
-    except (AnalysisError, PdfReadError, FileNotFoundError, ValueError) as exc:
+    except AnalysisError as exc:
         db.rollback()
-        _mark_failed(db, doc_id, str(exc))
+        _mark_failed(db, doc_id, str(exc), getattr(exc, "code", "ANALYSIS_FAILED"))
+    except PdfReadError as exc:
+        db.rollback()
+        _mark_failed(db, doc_id, str(exc), ErrorCode.UNREADABLE_PDF)
+    except (FileNotFoundError, ValueError) as exc:
+        db.rollback()
+        _mark_failed(db, doc_id, str(exc), ErrorCode.INTERNAL_ERROR)
     except Exception:
         db.rollback()
         # Full traceback goes to the logs; the user gets a safe message.
@@ -144,21 +276,33 @@ async def process_document_task(doc_id: int, file_path: str, mode: str):
         _mark_failed(
             db, doc_id,
             "An unexpected error occurred while analysing this document. Please try again.",
+            ErrorCode.INTERNAL_ERROR,
         )
     finally:
         db.close()
 
 
-def _mark_failed(db: Session, doc_id: int, message: str):
+def _mark_failed(db: Session, doc_id: int, message: str, code: str = "ANALYSIS_FAILED"):
+    """Record why analysis failed so /status can report it with a stable code."""
     try:
         doc = db.query(models.Document).filter(models.Document.id == doc_id).first()
         if doc:
             doc.status = "FAILED"
-            doc.error_message = message[:500]
+            # The column stores one string; prefix the code so the reason
+            # survives without a schema migration.
+            doc.error_message = f"[{code}] {message}"[:500]
             db.commit()
-        logger.error("Document %s failed: %s", doc_id, message)
+        logger.error("Document %s failed (%s): %s", doc_id, code, message)
     except Exception:
         logger.exception("Could not record failure for document %s", doc_id)
+
+
+def _split_error(stored: str) -> tuple:
+    """Split a stored '[CODE] message' back into (code, message)."""
+    if stored and stored.startswith("[") and "] " in stored:
+        code, _, message = stored[1:].partition("] ")
+        return code, message
+    return "ANALYSIS_FAILED", stored or "Analysis failed."
 
 
 @app.get("/api/v1/health")
@@ -174,21 +318,51 @@ async def analyze_pdf(
     db: Session = Depends(get_db),
 ):
     if mode not in VALID_MODES:
-        raise HTTPException(400, f"Invalid mode. Expected one of {', '.join(VALID_MODES)}.")
+        raise ApiError(
+            400, ErrorCode.INVALID_MODE,
+            f"Invalid mode. Expected one of {', '.join(VALID_MODES)}.",
+        )
 
     filename = file.filename or "document.pdf"
     if not filename.lower().endswith(".pdf"):
-        raise HTTPException(400, "Only PDF files are supported.")
+        raise ApiError(400, ErrorCode.INVALID_FILE_TYPE, "Only PDF files are supported.")
 
-    contents = await file.read()
+    try:
+        contents = await file.read()
+    except Exception as exc:
+        logger.exception("Failed to read uploaded file %s", filename)
+        raise ApiError(
+            400, ErrorCode.INVALID_FILE_TYPE,
+            "The uploaded file could not be read. Please try again.",
+        ) from exc
+
     if not contents:
-        raise HTTPException(400, "The uploaded file is empty.")
+        raise ApiError(400, ErrorCode.EMPTY_FILE, "The uploaded file is empty.")
     if len(contents) > MAX_UPLOAD_BYTES:
-        raise HTTPException(
-            413, f"File too large. Maximum size is {MAX_UPLOAD_BYTES // (1024 * 1024)} MB."
+        raise ApiError(
+            413, ErrorCode.FILE_TOO_LARGE,
+            f"File too large. Maximum size is {MAX_UPLOAD_BYTES // (1024 * 1024)} MB.",
         )
     if not contents.startswith(b"%PDF"):
-        raise HTTPException(400, "This file is not a valid PDF.")
+        raise ApiError(
+            400, ErrorCode.INVALID_PDF,
+            "This file is not a valid PDF. It may be renamed or corrupted.",
+        )
+
+    # Reject a structurally broken PDF here, while we can still answer with a
+    # status code. Once analysis is backgrounded the client only sees FAILED,
+    # so a file PyMuPDF cannot open at all is far more useful caught now.
+    try:
+        probe_blocks = _probe_pdf(contents)
+    except PdfReadError as exc:
+        raise ApiError(422, ErrorCode.UNREADABLE_PDF, str(exc)) from exc
+
+    if not probe_blocks:
+        raise ApiError(
+            422, ErrorCode.UNREADABLE_PDF,
+            "No readable text found in this PDF. It may be a scanned image — "
+            "please upload a text-based PDF.",
+        )
 
     doc = models.Document(title=filename, mode=mode, status="PROCESSING")
     db.add(doc)
@@ -199,8 +373,18 @@ async def analyze_pdf(
     # the same row works on any machine or dyno.
     stored_name = f"{doc.id}_{uuid.uuid4().hex[:8]}.pdf"
     abs_path = os.path.join(UPLOAD_DIR, stored_name)
-    with open(abs_path, "wb") as fh:
-        fh.write(contents)
+    try:
+        with open(abs_path, "wb") as fh:
+            fh.write(contents)
+    except OSError as exc:
+        # The row would otherwise point at a file that was never written.
+        logger.exception("Could not write upload for document %s", doc.id)
+        db.delete(doc)
+        db.commit()
+        raise ApiError(
+            500, ErrorCode.STORAGE_ERROR,
+            "The document could not be saved on the server. Please try again.",
+        ) from exc
 
     doc.file_path = stored_name
     db.commit()
@@ -219,12 +403,17 @@ async def analyze_pdf(
 def check_status(doc_id: int, db: Session = Depends(get_db)):
     doc = db.query(models.Document).filter(models.Document.id == doc_id).first()
     if not doc:
-        raise HTTPException(404, "Document not found.")
+        raise ApiError(
+            404, ErrorCode.DOCUMENT_NOT_FOUND,
+            f"No document found with id {doc_id}.",
+        )
 
     if doc.status == "FAILED":
+        code, message = _split_error(doc.error_message)
         return {
             "status": "FAILED",
-            "error": doc.error_message or "Analysis failed.",
+            "error": message,
+            "error_code": code,
         }
 
     if doc.status != "COMPLETED":
@@ -268,11 +457,17 @@ def check_status(doc_id: int, db: Session = Depends(get_db)):
 def get_document_file(doc_id: int, db: Session = Depends(get_db)):
     doc = db.query(models.Document).filter(models.Document.id == doc_id).first()
     if not doc:
-        raise HTTPException(404, "Document not found.")
+        raise ApiError(
+            404, ErrorCode.DOCUMENT_NOT_FOUND,
+            f"No document found with id {doc_id}.",
+        )
 
     path = _resolve_upload(doc.file_path)
     if not path or not os.path.exists(path):
-        raise HTTPException(404, "The document file is no longer available on the server.")
+        raise ApiError(
+            404, ErrorCode.FILE_NOT_FOUND,
+            "The document file is no longer available on the server.",
+        )
 
     return FileResponse(path, media_type="application/pdf", filename=doc.title or "document.pdf")
 
@@ -281,7 +476,10 @@ def get_document_file(doc_id: int, db: Session = Depends(get_db)):
 def delete_document(doc_id: int, db: Session = Depends(get_db)):
     doc = db.query(models.Document).filter(models.Document.id == doc_id).first()
     if not doc:
-        raise HTTPException(404, "Document not found.")
+        raise ApiError(
+            404, ErrorCode.DOCUMENT_NOT_FOUND,
+            f"No document found with id {doc_id}.",
+        )
 
     path = _resolve_upload(doc.file_path)
     if path and os.path.exists(path):
@@ -304,23 +502,35 @@ async def chat_with_document(
     doc_id: int, request: ChatRequest, db: Session = Depends(get_db)
 ):
     if not GROQ_API_KEY:
-        raise HTTPException(503, "The legal assistant is not configured on this server.")
+        raise ApiError(
+            503, ErrorCode.LLM_NOT_CONFIGURED,
+            "The legal assistant is not configured on this server.",
+        )
 
     doc = db.query(models.Document).filter(models.Document.id == doc_id).first()
     if not doc:
-        raise HTTPException(404, "Document not found.")
+        raise ApiError(
+            404, ErrorCode.DOCUMENT_NOT_FOUND,
+            f"No document found with id {doc_id}.",
+        )
 
     path = _resolve_upload(doc.file_path)
     if not path or not os.path.exists(path):
-        raise HTTPException(404, "The document file is no longer available for chat.")
+        raise ApiError(
+            404, ErrorCode.FILE_NOT_FOUND,
+            "The document file is no longer available for chat.",
+        )
 
     try:
         blocks = extract_text_with_bounding_boxes(path)
     except PdfReadError as exc:
-        raise HTTPException(422, str(exc))
-    except Exception:
+        raise ApiError(422, ErrorCode.UNREADABLE_PDF, str(exc)) from exc
+    except Exception as exc:
         logger.exception("Text extraction failed during chat for document %s", doc_id)
-        raise HTTPException(422, "Could not read the text of this document.")
+        raise ApiError(
+            422, ErrorCode.UNREADABLE_PDF,
+            "Could not read the text of this document.",
+        ) from exc
 
     full_text = "\n".join(b["text"] for b in blocks)[:24000]
 
@@ -336,16 +546,40 @@ async def chat_with_document(
         full_text += f"\n\nPREVIOUSLY IDENTIFIED RISKS IN THIS DOCUMENT:\n{findings}"
 
     try:
-        client = AsyncGroq(api_key=GROQ_API_KEY)
-        response = await client.chat.completions.create(
-            model=GROQ_MODEL,
-            messages=[
-                {"role": "system", "content": build_chat_prompt(doc.mode or "Personal", full_text)},
-                {"role": "user", "content": request.query},
-            ],
-            temperature=0.2,
+        client = AsyncGroq(api_key=GROQ_API_KEY, timeout=LLM_TIMEOUT_SECONDS)
+        response = await asyncio.wait_for(
+            client.chat.completions.create(
+                model=GROQ_MODEL,
+                messages=[
+                    {"role": "system",
+                     "content": build_chat_prompt(doc.mode or "Personal", full_text)},
+                    {"role": "user", "content": request.query},
+                ],
+                temperature=0.2,
+            ),
+            timeout=LLM_TIMEOUT_SECONDS,
         )
-        return {"answer": response.choices[0].message.content}
-    except Exception:
+    except (asyncio.TimeoutError, TimeoutError) as exc:
+        # 504: the upstream model did not answer in time.
+        logger.warning("Chat completion timed out for document %s", doc_id)
+        raise ApiError(
+            504, ErrorCode.LLM_TIMEOUT,
+            "The legal assistant took too long to respond. Please try again.",
+        ) from exc
+    except Exception as exc:
+        # 502: we reached the upstream service but it failed.
         logger.exception("Chat completion failed for document %s", doc_id)
-        raise HTTPException(502, "The legal assistant is temporarily unavailable. Please try again.")
+        raise ApiError(
+            502, ErrorCode.LLM_UNAVAILABLE,
+            "The legal assistant is temporarily unavailable. Please try again.",
+        ) from exc
+
+    try:
+        return {"answer": response.choices[0].message.content}
+    except (AttributeError, IndexError, TypeError) as exc:
+        # The SDK returned a shape we don't recognise.
+        logger.exception("Unexpected chat response shape for document %s", doc_id)
+        raise ApiError(
+            502, ErrorCode.LLM_UNAVAILABLE,
+            "The legal assistant returned an unreadable response. Please try again.",
+        ) from exc
