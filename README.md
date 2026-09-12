@@ -47,7 +47,7 @@ Consumer Protection Act 2019, DPDP Act 2023, Arbitration & Conciliation Act 1996
 
 **Frontend** — React 19, Vite, TailwindCSS, Framer Motion, Zustand, react-pdf-highlighter
 **Backend** — Python, FastAPI, SQLAlchemy, PyMuPDF
-**AI** — Groq API (`llama-3.3-70b-versatile`)
+**AI** — Groq API (`openai/gpt-oss-120b`)
 **Database** — SQLite locally, PostgreSQL in production
 
 ---
@@ -97,7 +97,7 @@ App runs at `http://localhost:5173`.
 | Variable | Required | Default | Purpose |
 |----------|----------|---------|---------|
 | `GROQ_API_KEY` | **Yes** | — | Groq API key for analysis and chat |
-| `GROQ_MODEL` | No | `llama-3.3-70b-versatile` | Model to use |
+| `GROQ_MODEL` | No | `openai/gpt-oss-120b` | Model to use |
 | `ALLOWED_ORIGINS` | No | localhost dev ports | Comma-separated CORS origins |
 | `DATABASE_URL` | No | local SQLite | Postgres URL in production |
 | `UPLOAD_DIR` | No | `backend/uploads` | Where PDFs are stored |
