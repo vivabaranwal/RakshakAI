@@ -1,5 +1,7 @@
 # 🛡️ Rakshak AI
 
+**Live demo:** LIVE_FRONTEND_URL (API: LIVE_API_URL)
+
 **AI-powered legal contract analysis for India.**
 
 Rakshak AI reads an Indian legal document, flags clauses that are unfair, unenforceable, or
@@ -16,12 +18,25 @@ Consumer Protection Act 2019, DPDP Act 2023, Arbitration & Conciliation Act 1996
 
 ---
 
+## Features
+
+- Reads PDFs, scans and phone photos (PNG, JPG, WEBP), with OCR in English and Hindi.
+- Flags the most serious clauses, with a fairness score, the Indian law behind each finding and a suggested replacement.
+- Highlights every flagged clause on the document itself.
+- Answers questions about the uploaded document.
+- Works without an account. Files are deleted automatically after 24 hours.
+
+On the free AI plan, only the longest sections of a long contract are analysed, and the
+summary says when that happens. The findings are written by an AI model and can be wrong.
+
+---
+
 ## How it works
 
 1. **Choose your mode** — Personal, Enterprise, or Govt. Each applies a different lens.
-2. **Upload a PDF** — rental agreement, offer letter, MSA, tender document.
+2. **Upload a PDF, scan or photo** — rental agreement, offer letter, MSA, tender document.
 3. **AI analyses it** — clause by clause, against Indian law, producing a fairness score.
-4. **Review the findings** — risky clauses are highlighted **in light red directly on the PDF**,
+4. **Review the findings** — risky clauses are highlighted **directly on the document**,
    colour-coded by severity, with the offending statute cited.
 5. **Get the fix** — each flagged clause comes with a suggested fair replacement, ready to copy.
 6. **Ask questions** — the built-in legal assistant answers anything about your document,
@@ -46,8 +61,8 @@ Consumer Protection Act 2019, DPDP Act 2023, Arbitration & Conciliation Act 1996
 ## Tech Stack
 
 **Frontend** — React 19, Vite, TailwindCSS, Framer Motion, Zustand, react-pdf-highlighter
-**Backend** — Python, FastAPI, SQLAlchemy, PyMuPDF
-**AI** — Groq API (`llama-3.3-70b-versatile`)
+**Backend** — Python, FastAPI, SQLAlchemy, PyMuPDF, Tesseract OCR
+**AI** — Groq API (`openai/gpt-oss-120b`)
 **Database** — SQLite locally, PostgreSQL in production
 
 ---
@@ -56,7 +71,9 @@ Consumer Protection Act 2019, DPDP Act 2023, Arbitration & Conciliation Act 1996
 
 ### Prerequisites
 - Node.js 18+
-- Python 3.10+
+- Python 3.11+
+- [Tesseract](https://tesseract-ocr.github.io/tessdoc/Installation.html) with the `eng`, `hin` and `osd`
+  data, only needed for scans and photos
 - A free Groq API key from [console.groq.com](https://console.groq.com)
 
 ### 1. Backend
@@ -76,6 +93,9 @@ uvicorn app.main:app --reload
 ```
 
 API runs at `http://127.0.0.1:8000` — interactive docs at `/docs`.
+
+To run the tests, `pip install -r requirements-dev.txt` and then `pytest`. The OCR tests are
+skipped if Tesseract is not installed.
 
 ### 2. Frontend
 
@@ -97,11 +117,12 @@ App runs at `http://localhost:5173`.
 | Variable | Required | Default | Purpose |
 |----------|----------|---------|---------|
 | `GROQ_API_KEY` | **Yes** | — | Groq API key for analysis and chat |
-| `GROQ_MODEL` | No | `llama-3.3-70b-versatile` | Model to use |
+| `GROQ_MODEL` | No | `openai/gpt-oss-120b` | Model to use |
 | `ALLOWED_ORIGINS` | No | localhost dev ports | Comma-separated CORS origins |
 | `DATABASE_URL` | No | local SQLite | Postgres URL in production |
-| `UPLOAD_DIR` | No | `backend/uploads` | Where PDFs are stored |
-| `MAX_UPLOAD_BYTES` | No | `15728640` (15 MB) | Upload size limit |
+| `ENABLE_DOCS` | No | `false` | Serve the API docs at `/docs` |
+
+The rest are listed in [`backend/.env.example`](backend/.env.example).
 
 ### Frontend (`frontend/.env`)
 
@@ -111,23 +132,17 @@ App runs at `http://localhost:5173`.
 
 ---
 
-## Deployment
+## Deploy for free
 
-A [`render.yaml`](render.yaml) blueprint is included — it provisions the API, a static
-frontend, a Postgres database, and a persistent disk for uploads in one go.
+1. **Neon:** create a project and copy its connection string.
+2. **Render:** New > Blueprint, pick this repo, and set `DATABASE_URL` (from Neon), `GROQ_API_KEY`
+   (from Groq) and `ALLOWED_ORIGINS` (your Vercel URL).
+3. **Vercel:** import the repo with `frontend` as the root directory, and set `VITE_API_URL` to the
+   Render URL.
 
-1. Push to GitHub.
-2. On [Render](https://render.com): **New → Blueprint**, select the repo.
-3. Set `GROQ_API_KEY` in the dashboard (it is deliberately not in the blueprint).
-4. After the first deploy, set the API's `ALLOWED_ORIGINS` to your frontend URL and the
-   frontend's `VITE_API_URL` to your API URL, then redeploy.
+The first request after 15 idle minutes takes about a minute, because the free server has to wake up.
 
-**Important for any host:** uploads and SQLite must not live on ephemeral disk. Either mount
-a persistent volume and point `UPLOAD_DIR` at it (as the blueprint does), or set `DATABASE_URL`
-to a managed Postgres instance. Without this, documents vanish on restart.
-
-The frontend ships SPA rewrite rules for both Render (`_redirects`) and Vercel (`vercel.json`),
-so deep links like `/personal` survive a refresh.
+Full steps, limits and security notes are in [DEPLOY.md](DEPLOY.md).
 
 ---
 
@@ -135,12 +150,12 @@ so deep links like `/personal` survive a refresh.
 
 | Method | Endpoint | Purpose |
 |--------|----------|---------|
-| `GET` | `/api/v1/health` | Health check and LLM configuration status |
-| `POST` | `/api/v1/analyze` | Upload a PDF (`file`, `mode`) → `202` with `doc_id` |
+| `GET` | `/api/v1/health` | Health check, with a list of missing settings |
+| `POST` | `/api/v1/analyze` | Upload a file (`file`, `mode`) → `202` with `doc_id` |
 | `GET` | `/api/v1/status/{doc_id}` | Poll analysis; returns clauses when `COMPLETED` |
-| `GET` | `/api/v1/file/{doc_id}` | Stream the stored PDF |
+| `GET` | `/api/v1/file/{doc_id}` | The stored PDF |
 | `POST` | `/api/v1/chat/{doc_id}` | Ask a question about the document |
-| `DELETE` | `/api/v1/document/{doc_id}` | Delete a document and its file |
+| `DELETE` | `/api/v1/document/{doc_id}` | Delete a document and its results |
 
 Analysis runs in the background: `/analyze` returns immediately with `202`, then the client
 polls `/status` until `COMPLETED` or `FAILED`. Failures carry a human-readable `error`.
@@ -153,21 +168,25 @@ polls `/status` until `COMPLETED` or `FAILED`. Failures carry a human-readable `
 RakshakAI/
 ├── backend/
 │   ├── app/
-│   │   ├── main.py              # FastAPI routes, migrations
+│   │   ├── main.py              # FastAPI routes and the analysis task
 │   │   ├── config.py            # env-driven configuration
+│   │   ├── database.py          # engine and migrations
 │   │   ├── models.py            # Document & Clause models
-│   │   ├── database.py          # SQLite/Postgres engine
+│   │   ├── security.py          # size limits, rate limits, headers
+│   │   ├── worker.py            # reads untrusted files in its own process
 │   │   └── services/
 │   │       ├── indian_law.py    # Indian statutes + prompt construction
 │   │       ├── clause_analyzer.py
-│   │       └── pdf_extractor.py # text + bounding boxes
-│   └── requirements.txt
+│   │       ├── llm.py           # Groq calls
+│   │       ├── pdf_extractor.py # text + bounding boxes
+│   │       ├── ocr.py           # Tesseract
+│   │       └── sandbox.py       # starts the worker with a time limit
+│   ├── tests/
+│   └── Dockerfile
 ├── frontend/
+│   ├── public/samples/          # sample contracts for the demo
 │   └── src/
-│       ├── lib/api.js           # API client, severity tokens
-│       ├── pages/               # LandingPage, Workspace
-│       ├── components/          # RiskFeed, HighlightViewer, LegalAssistant
-│       └── store/               # Zustand state
+├── DEPLOY.md
 └── render.yaml
 ```
 

@@ -1,17 +1,16 @@
 """LLM-backed clause analysis grounded in Indian law."""
 import json
 import logging
-from groq import AsyncGroq
 
-from ..config import GROQ_API_KEY, GROQ_MODEL
-from .indian_law import build_system_prompt
+from ..config import GROQ_API_KEY, MAX_ANALYSIS_CHARS
+from . import llm
+from .indian_law import build_system_prompt, wrap_document
+from .llm import AnalysisError
 
 logger = logging.getLogger(__name__)
 
 # Blocks shorter than this are headings/page numbers, not clauses.
 MIN_BLOCK_CHARS = 40
-# Cap what we send so a long contract still fits the context window.
-MAX_BLOCKS = 120
 MAX_BLOCK_CHARS = 1200
 
 SEVERITY_BY_SCORE = ((25, "FRAUD"), (50, "ALERT"), (75, "CAUTION"))
@@ -26,10 +25,6 @@ VALID_TYPES = {
 }
 
 
-class AnalysisError(Exception):
-    """Raised when analysis cannot be completed. Caller marks the doc FAILED."""
-
-
 def _severity_for(score: int) -> str:
     for threshold, label in SEVERITY_BY_SCORE:
         if score <= threshold:
@@ -37,17 +32,24 @@ def _severity_for(score: int) -> str:
     return "CAUTION"
 
 
-def _select_blocks(text_blocks: list) -> list:
-    """Pick substantive blocks, keeping their original indices for bbox lookup."""
+def _select_blocks(text_blocks: list) -> tuple:
+    """
+    Pick substantive blocks, keeping their original indices for bbox lookup.
+    Also returns how many there were before the size cap.
+    """
     candidates = [
         (i, b) for i, b in enumerate(text_blocks)
         if len(b.get("text", "").strip()) >= MIN_BLOCK_CHARS
     ]
     # Prefer longer blocks when we must truncate — they carry the real terms.
-    if len(candidates) > MAX_BLOCKS:
-        candidates = sorted(candidates, key=lambda p: -len(p[1]["text"]))[:MAX_BLOCKS]
-        candidates.sort(key=lambda p: p[0])
-    return candidates
+    selected, used = [], 0
+    for index, block in sorted(candidates, key=lambda p: -len(p[1]["text"])):
+        size = min(len(block["text"]), MAX_BLOCK_CHARS)
+        if used + size > MAX_ANALYSIS_CHARS:
+            break
+        selected.append((index, block))
+        used += size
+    return sorted(selected, key=lambda p: p[0]), len(candidates)
 
 
 async def analyze_contract_clauses(text_blocks: list, mode: str = "Personal") -> dict:
@@ -61,42 +63,51 @@ async def analyze_contract_clauses(text_blocks: list, mode: str = "Personal") ->
     if not GROQ_API_KEY:
         raise AnalysisError(
             "GROQ_API_KEY is not configured on the server. "
-            "Set it in the backend environment to enable analysis."
+            "Set it in the backend environment to enable analysis.",
+            code="LLM_NOT_CONFIGURED",
         )
 
-    candidates = _select_blocks(text_blocks)
+    candidates, total_candidates = _select_blocks(text_blocks)
     if not candidates:
-        # A scanned/image PDF yields no extractable text.
         raise AnalysisError(
-            "No readable text found in this PDF. It may be a scanned image — "
-            "please upload a text-based PDF."
+            "No readable text found in this document. If it is a scan or photo, "
+            "try a sharper, well-lit copy.",
+            code="UNREADABLE_PDF",
         )
 
     indexed_text = "\n\n".join(
         f"[{i}] {b['text'][:MAX_BLOCK_CHARS]}" for i, b in candidates
     )
 
+    content = await llm.ask(
+        [
+            {"role": "system", "content": build_system_prompt(mode)},
+            {"role": "user", "content": wrap_document(indexed_text)},
+        ],
+        response_format={"type": "json_object"},
+        temperature=0.1,
+    )
     try:
-        client = AsyncGroq(api_key=GROQ_API_KEY)
-        response = await client.chat.completions.create(
-            model=GROQ_MODEL,
-            messages=[
-                {"role": "system", "content": build_system_prompt(mode)},
-                {"role": "user", "content": indexed_text},
-            ],
-            response_format={"type": "json_object"},
-            temperature=0.1,
-        )
-        parsed = json.loads(response.choices[0].message.content)
+        parsed = json.loads(content)
     except json.JSONDecodeError as exc:
         logger.exception("LLM returned non-JSON output")
-        raise AnalysisError("The AI returned an unreadable response. Please try again.") from exc
-    except Exception as exc:
-        logger.exception("Groq API call failed")
-        raise AnalysisError(f"Could not reach the analysis service: {exc}") from exc
+        raise AnalysisError(
+            "The AI returned an unreadable response. Please try again.",
+            code="LLM_BAD_RESPONSE",
+        ) from exc
+
+    if not isinstance(parsed, dict):
+        # Valid JSON, wrong type — e.g. a bare list or string.
+        raise AnalysisError(
+            "The AI returned an unexpected response. Please try again.",
+            code="LLM_BAD_RESPONSE",
+        )
 
     flagged = []
-    for item in parsed.get("clauses", []):
+    items = parsed.get("clauses")
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
         try:
             idx = int(item.get("block_index", -1))
         except (TypeError, ValueError):
@@ -133,8 +144,8 @@ async def analyze_contract_clauses(text_blocks: list, mode: str = "Personal") ->
             "type": clause_type,
             "severity": severity,
             "legal_basis": legal_basis,
-            "explanation": item.get("explanation", ""),
-            "suggested_clause": item.get("suggested_clause", ""),
+            "explanation": str(item.get("explanation") or ""),
+            "suggested_clause": str(item.get("suggested_clause") or ""),
             "fairness_score": score,
             "text": block.get("text", ""),
             "page": block.get("page", 1),
@@ -163,6 +174,11 @@ async def analyze_contract_clauses(text_blocks: list, mode: str = "Personal") ->
             parts.append(f"{alert} heavily one-sided")
         detail = f" ({', '.join(parts)})" if parts else ""
         summary = f"{len(flagged)} risky clause(s) identified{detail}."
+    if len(candidates) < total_candidates:
+        summary += (
+            f" This is a long document: only the {len(candidates)} longest of "
+            f"{total_candidates} sections were checked."
+        )
 
     return {
         "risk_score": risk_score,

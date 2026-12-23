@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { ShieldCheck, Scale, Copy, Check, ChevronDown, FileWarning } from 'lucide-react';
+import {
+    ShieldCheck, Scale, Copy, Check, ChevronDown, FileWarning, ScanText, AlertTriangle,
+} from 'lucide-react';
 import { severityOf } from '../lib/api';
 
 function ScoreRing({ riskScore, isProcessing }) {
@@ -145,7 +147,7 @@ function ClauseCard({ clause, isActive, onSelect }) {
 }
 
 export default function RiskFeed({
-    clauses, summary, riskScore, selected, onSelect, isProcessing, title,
+    clauses, summary, riskScore, selected, onSelect, isProcessing, progress, title, ocr,
 }) {
     const counts = clauses.reduce((acc, c) => {
         const k = c.severity || 'CAUTION';
@@ -154,7 +156,7 @@ export default function RiskFeed({
     }, {});
 
     return (
-        <div className="flex h-full flex-col overflow-hidden bg-latte-bg">
+        <div className="flex h-full w-full flex-col overflow-hidden bg-latte-bg">
             {/* Header */}
             <div className="flex-none border-b-2 border-latte-ink bg-latte-bg p-4 sm:p-6">
                 <div className="flex items-start gap-3.5 sm:gap-5">
@@ -164,7 +166,7 @@ export default function RiskFeed({
                             {title || 'Analysis'}
                         </h2>
                         <p className="mt-1 font-serif text-xs italic leading-relaxed text-latte-subtext sm:mt-1.5 sm:text-sm">
-                            {isProcessing ? 'Reviewing clauses against Indian statutes…' : summary}
+                            {isProcessing ? `${progress || 'Reviewing clauses against Indian statutes'}…` : summary}
                         </p>
                         {!isProcessing && clauses.length > 0 && (
                             <div className="mt-3 flex flex-wrap gap-1.5">
@@ -180,8 +182,20 @@ export default function RiskFeed({
                                 )}
                             </div>
                         )}
+                        {!isProcessing && ocr && (
+                            <span className="mt-2 inline-flex items-center gap-1.5 border border-latte-ink px-3 py-1 font-sans text-[10px] font-semibold uppercase tracking-[0.15em] text-latte-ink">
+                                <ScanText className="h-3 w-3" />
+                                OCR used on {ocr.pages} page{ocr.pages > 1 ? 's' : ''}
+                            </span>
+                        )}
                     </div>
                 </div>
+                {!isProcessing && ocr?.lowConfidence && (
+                    <p className="mt-4 flex items-start gap-2 border border-amber-800 bg-amber-100 p-3 font-sans text-xs text-amber-900">
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 flex-none" />
+                        This scan is hard to read, results may miss clauses.
+                    </p>
+                )}
             </div>
 
             {/* Clause list */}

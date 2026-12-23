@@ -3,10 +3,12 @@ import { create } from 'zustand';
 const KEY_DOC = 'rakshak_doc_id';
 const KEY_MODE = 'rakshak_mode';
 
+// Older versions of the app stored a number here, which no longer works.
+const isDocId = (id) => typeof id === 'string' && /^[0-9a-f]{32}$/.test(id);
+
 const readStoredId = () => {
     const raw = localStorage.getItem(KEY_DOC);
-    const n = raw ? parseInt(raw, 10) : NaN;
-    return Number.isFinite(n) ? n : null;
+    return isDocId(raw) ? raw : null;
 };
 
 export const useDocumentStore = create((set) => ({
@@ -17,6 +19,8 @@ export const useDocumentStore = create((set) => ({
     riskScore: null,
     summary: '',
     title: '',
+    ocr: null,
+    progress: '',
     selectedClause: null,
     isProcessing: false,
     error: '',
@@ -27,27 +31,29 @@ export const useDocumentStore = create((set) => ({
     },
 
     setDocId: (id) => {
-        const n = typeof id === 'string' ? parseInt(id, 10) : id;
-        if (!Number.isFinite(n)) return;
-        localStorage.setItem(KEY_DOC, String(n));
-        set({ docId: n });
+        if (!isDocId(id)) return;
+        localStorage.setItem(KEY_DOC, id);
+        set({ docId: id });
     },
 
     setActiveFileUrl: (activeFileUrl) => set({ activeFileUrl }),
     setIsProcessing: (isProcessing) => set({ isProcessing }),
+    setProgress: (progress) => set({ progress }),
     setError: (error) => set({ error, isProcessing: false }),
     setSelectedClause: (selectedClause) => set({ selectedClause }),
 
-    setDocumentData: ({ url, clauses, riskScore, summary = '', docId = null, title = '' }) =>
+    setDocumentData: ({ url, clauses, riskScore, summary = '', docId = null, title = '', ocr = null }) =>
         set((state) => {
             const finalId = docId ?? state.docId;
-            if (Number.isFinite(finalId)) localStorage.setItem(KEY_DOC, String(finalId));
+            if (isDocId(finalId)) localStorage.setItem(KEY_DOC, finalId);
             return {
                 activeFileUrl: url ?? state.activeFileUrl,
                 clauses: clauses ?? [],
                 riskScore: riskScore ?? null,
                 summary,
                 title,
+                ocr,
+                progress: '',
                 docId: finalId,
                 selectedClause: null,
                 isProcessing: false,
@@ -64,6 +70,8 @@ export const useDocumentStore = create((set) => ({
             riskScore: null,
             summary: '',
             title: '',
+            ocr: null,
+            progress: '',
             selectedClause: null,
             isProcessing: false,
             error: '',

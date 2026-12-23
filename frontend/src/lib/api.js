@@ -8,15 +8,46 @@ export const API_URL = base.endsWith('/api/v1') ? base : `${base}/api/v1`;
 
 export const api = axios.create({ baseURL: API_URL, timeout: 60000 });
 
-/** Pull a readable message out of an axios error. */
+// An upload may have to wake the server first, and a chat answer may have to
+// wait for the free AI quota to refill.
+export const SLOW_REQUEST = { timeout: 120000 };
+
+export const UNREACHABLE_MESSAGE =
+    'Cannot reach the server. Check that the backend is running.';
+
+/**
+ * Pull a readable message out of an axios error.
+ *
+ * The API returns a structured envelope:
+ *   {"error": {"code": "UNREADABLE_PDF", "message": "...", "status": 400}}
+ * Older responses used a bare {"detail": "..."} string, and both are still
+ * accepted so this keeps working against an un-upgraded backend.
+ */
 export function errorMessage(err, fallback = 'Something went wrong. Please try again.') {
-    const detail = err?.response?.data?.detail ?? err?.response?.data?.error;
-    if (typeof detail === 'string' && detail) return detail;
+    const data = err?.response?.data;
+
+    // Structured envelope (current).
+    if (typeof data?.error?.message === 'string' && data.error.message) {
+        return data.error.message;
+    }
+    // Legacy shapes: {"detail": "..."} or {"error": "..."}.
+    const legacy = data?.detail ?? data?.error;
+    if (typeof legacy === 'string' && legacy) return legacy;
+
     if (err?.code === 'ECONNABORTED') return 'The request timed out. Please try again.';
     if (err?.message === 'Network Error') {
-        return 'Cannot reach the server. Check that the backend is running.';
+        return UNREACHABLE_MESSAGE;
     }
     return fallback;
+}
+
+/**
+ * The stable machine-readable code for an error, when the API supplied one.
+ * Prefer branching on this over matching message text, which may be reworded.
+ */
+export function errorCode(err) {
+    const code = err?.response?.data?.error?.code;
+    return typeof code === 'string' ? code : null;
 }
 
 export const fileUrl = (docId) => `${API_URL}/file/${docId}`;
