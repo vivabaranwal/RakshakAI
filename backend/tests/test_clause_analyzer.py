@@ -12,8 +12,11 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
+from groq import RateLimitError
 
+from app.services import clause_analyzer
 from app.services.clause_analyzer import AnalysisError, analyze_contract_clauses
 
 # Two blocks long enough to clear MIN_BLOCK_CHARS (40), so _select_blocks keeps
@@ -55,7 +58,7 @@ def _patch_groq(response=None, side_effect=None):
             )
         )
     )
-    return patch("app.services.clause_analyzer.AsyncGroq", return_value=client)
+    return patch("app.services.llm.AsyncGroq", return_value=client)
 
 
 # -- Success ------------------------------------------------------------------
@@ -219,3 +222,38 @@ async def test_missing_api_key_fails_without_calling_the_llm(monkeypatch):
 
     assert exc_info.value.code == "LLM_NOT_CONFIGURED"
     mock_groq.assert_not_called()
+
+
+def _rate_limited(retry_after):
+    request = httpx.Request("POST", "https://api.groq.com")
+    response = httpx.Response(429, headers={"retry-after": retry_after}, request=request)
+    return RateLimitError("limit reached for org_123", response=response, body=None)
+
+
+async def test_exhausted_quota_is_reported_as_busy():
+    with _patch_groq(side_effect=_rate_limited("3000")):
+        with pytest.raises(AnalysisError) as exc_info:
+            await analyze_contract_clauses(TEXT_BLOCKS)
+
+    assert exc_info.value.code == "LLM_BUSY"
+    assert str(exc_info.value) == "The free AI quota is busy, please try again in a minute."
+
+
+async def test_short_quota_wait_is_retried_once():
+    effects = [_rate_limited("0"), _groq_response({"clauses": []})]
+    with _patch_groq(side_effect=effects):
+        result = await analyze_contract_clauses(TEXT_BLOCKS)
+    assert result["clauses"] == []
+
+
+async def test_long_document_is_trimmed_and_says_so(monkeypatch):
+    monkeypatch.setattr(clause_analyzer, "MAX_ANALYSIS_CHARS", len(TEXT_BLOCKS[0]["text"]))
+    with _patch_groq(_groq_response({"clauses": []})):
+        result = await analyze_contract_clauses(TEXT_BLOCKS)
+    assert "only the 1 longest of 2 sections" in result["analysis_summary"]
+
+
+async def test_junk_items_in_the_response_are_skipped():
+    with _patch_groq(_groq_response({"clauses": ["text", None, 5]})):
+        result = await analyze_contract_clauses(TEXT_BLOCKS)
+    assert result["clauses"] == []
