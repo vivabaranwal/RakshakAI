@@ -40,7 +40,7 @@ function ClauseTooltip({ clause }) {
 }
 
 export default function HighlightViewer() {
-    const { activeFileUrl, clauses, selectedClause, setSelectedClause, isProcessing } =
+    const { activeFileUrl, clauses, selectedClause, setSelectedClause, isProcessing, progress } =
         useDocumentStore();
 
     // The library hands us its scrollTo through a callback ref on `pagesinit`.
@@ -156,7 +156,7 @@ export default function HighlightViewer() {
                     <div className="flex flex-col items-center gap-4 rounded-none border-2 border-latte-ink bg-latte-surface px-9 py-7">
                         <div className="h-9 w-9 animate-spin rounded-full border-2 border-latte-muted border-t-latte-ink" />
                         <span className="font-sans text-[10px] font-semibold uppercase tracking-[0.2em] text-latte-ink">
-                            Analysing under Indian law…
+                            {progress || 'Analysing under Indian law'}…
                         </span>
                     </div>
                 </div>

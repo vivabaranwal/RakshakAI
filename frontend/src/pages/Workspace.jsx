@@ -3,14 +3,37 @@ import { useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import { UploadCloud, AlertTriangle, X, FileText, RotateCcw, ArrowLeft } from 'lucide-react';
 
-import { api, errorMessage, fileUrl } from '../lib/api';
+import { api, errorMessage, fileUrl, SLOW_REQUEST } from '../lib/api';
 import { useDocumentStore } from '../store/useDocumentStore';
 import HighlightViewer from '../components/HighlightViewer';
 import LegalAssistant from '../components/LegalAssistant';
 import RiskFeed from '../components/RiskFeed';
+import ServerBanner from '../components/ServerBanner';
 
 const POLL_MS = 2500;
-const POLL_TIMEOUT_MS = 3 * 60 * 1000;
+// OCR on the free server takes about 40 seconds a page. The backend gives up on
+// a file after 25 minutes, so this only catches a server that went away.
+const POLL_TIMEOUT_MS = 30 * 60 * 1000;
+const MAX_POLL_FAILURES = 5;
+
+const MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
+const ACCEPTED = '.pdf,.png,.jpg,.jpeg,.webp,application/pdf,image/png,image/jpeg,image/webp';
+const ACCEPTED_NAME = /\.(pdf|png|jpe?g|webp)$/i;
+
+const SAMPLES = [
+    { label: 'Try a sample contract', file: 'sample-rental-agreement.pdf' },
+    { label: 'Try a scanned contract', file: 'sample-scanned-agreement.pdf' },
+];
+
+const toDocument = (data, url, docId) => ({
+    url,
+    clauses: data.clauses,
+    riskScore: data.risk_score,
+    summary: data.analysis_summary,
+    title: data.title,
+    ocr: data.ocr_pages ? { pages: data.ocr_pages, lowConfidence: data.ocr_low_confidence } : null,
+    docId,
+});
 
 const MODE_COPY = {
     Personal: {
@@ -48,7 +71,7 @@ export default function Workspace({ mode }) {
     const {
         docId, activeFileUrl, clauses, riskScore, summary, title, isProcessing, error,
         setDocumentData, selectedClause, setSelectedClause, reset,
-        setActiveFileUrl, setIsProcessing, setDocId, setMode, setError,
+        setActiveFileUrl, setIsProcessing, setDocId, setMode, setError, ocr, progress, setProgress,
     } = useDocumentStore();
 
     const [uploading, setUploading] = useState(false);
@@ -69,38 +92,46 @@ export default function Workspace({ mode }) {
         return () => { cancelled.current = true; };
     }, []);
 
+    // Go back to the upload view with the reason. Staying in the split view would
+    // show an empty risk list, which reads as "no risks found".
+    const fail = useCallback((message) => {
+        reset();
+        setError(message);
+    }, [reset, setError]);
+
     const poll = useCallback(async (id, url) => {
         const started = Date.now();
+        let failures = 0;
         while (!cancelled.current) {
             if (Date.now() - started > POLL_TIMEOUT_MS) {
-                setError('Analysis is taking longer than expected. Please try again.');
+                fail('Analysis is taking longer than expected. Please try again.');
                 return;
             }
             await new Promise((r) => setTimeout(r, POLL_MS));
             if (cancelled.current) return;
             try {
                 const { data } = await api.get(`/status/${id}`);
+                if (cancelled.current) return;
+                failures = 0;
                 if (data.status === 'COMPLETED') {
-                    setDocumentData({
-                        url,
-                        clauses: data.data.clauses,
-                        riskScore: data.data.risk_score,
-                        summary: data.data.analysis_summary,
-                        title: data.data.title,
-                        docId: id,
-                    });
+                    // Load the file again: a sideways scan is saved upright.
+                    setDocumentData(toDocument(data.data, `${url}?done`, id));
                     return;
                 }
                 if (data.status === 'FAILED') {
-                    setError(data.error || 'Analysis failed.');
+                    fail(data.error || 'Analysis failed.');
                     return;
                 }
+                setProgress(data.progress || '');
             } catch (err) {
-                setError(errorMessage(err, 'Lost connection while checking analysis status.'));
-                return;
+                failures += 1;
+                if (err?.response?.status === 404 || failures >= MAX_POLL_FAILURES) {
+                    fail(errorMessage(err, 'Lost connection while checking analysis status.'));
+                    return;
+                }
             }
         }
-    }, [setDocumentData, setError]);
+    }, [setDocumentData, setProgress, fail]);
 
     // Restore a previous session on refresh.
     useEffect(() => {
@@ -112,32 +143,29 @@ export default function Workspace({ mode }) {
         api.get(`/status/${docId}`)
             .then(({ data }) => {
                 if (data.status === 'COMPLETED') {
-                    setDocumentData({
-                        url,
-                        clauses: data.data.clauses,
-                        riskScore: data.data.risk_score,
-                        summary: data.data.analysis_summary,
-                        title: data.data.title,
-                        docId,
-                    });
-                } else if (data.status === 'PROCESSING' || data.status === 'PENDING') {
-                    poll(docId, url);
+                    setDocumentData(toDocument(data.data, url, docId));
+                } else if (data.status === 'FAILED') {
+                    fail(data.error || 'Analysis failed.');
                 } else {
-                    reset();
+                    poll(docId, url);
                 }
             })
-            .catch(() => reset());
+            .catch((err) => {
+                if (err?.response?.status === 404) reset();
+                // The server may still be waking up, so keep trying.
+                else poll(docId, url);
+            });
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
     const pickFile = (f) => {
         setError('');
         if (!f) return;
-        if (!f.name.toLowerCase().endsWith('.pdf')) {
-            setError('Only PDF files are supported.');
+        if (!ACCEPTED_NAME.test(f.name)) {
+            setError('Only PDF, PNG, JPG and WEBP files are supported.');
             return;
         }
-        if (f.size > 15 * 1024 * 1024) {
+        if (f.size > MAX_UPLOAD_BYTES) {
             setError('That file is larger than 15 MB.');
             return;
         }
@@ -151,18 +179,18 @@ export default function Workspace({ mode }) {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
-    const upload = async () => {
-        if (!file) return;
+    const upload = async (chosen) => {
         setUploading(true);
         setError('');
+        setProgress('');
         setIsProcessing(true);
 
         const form = new FormData();
-        form.append('file', file);
+        form.append('file', chosen);
         form.append('mode', mode);
 
         try {
-            const { data } = await api.post('/analyze', form);
+            const { data } = await api.post('/analyze', form, SLOW_REQUEST);
             const id = data.doc_id;
             setDocId(id);
             const url = fileUrl(id);
@@ -175,12 +203,24 @@ export default function Workspace({ mode }) {
         }
     };
 
+    const trySample = async (name) => {
+        setError('');
+        try {
+            const res = await fetch(`/samples/${name}`);
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            await upload(new File([await res.blob()], name, { type: 'application/pdf' }));
+        } catch {
+            setError('The sample could not be loaded. Please try again.');
+        }
+    };
+
     const startOver = () => { reset(); setFile(null); };
 
     // ---------- Upload view ----------
     if (!activeFileUrl) {
         return (
             <div className="min-h-[100svh] bg-latte-bg dot-grid pt-16">
+                <ServerBanner />
                 <div className="mx-auto flex w-full max-w-xl flex-col px-5 py-10 animate-fadeIn sm:px-6 sm:py-14">
                     <button
                         onClick={() => navigate('/')}
@@ -206,7 +246,7 @@ export default function Workspace({ mode }) {
                             ${dragging || file ? `${accent.ring} bg-latte-surface` : 'border-latte-muted bg-latte-surface hover:border-latte-ink'}`}
                     >
                         <input
-                            id="rakshak-file" type="file" accept="application/pdf,.pdf"
+                            id="rakshak-file" type="file" accept={ACCEPTED}
                             className="hidden"
                             onChange={(e) => pickFile(e.target.files[0])}
                         />
@@ -233,13 +273,17 @@ export default function Workspace({ mode }) {
                                 <UploadCloud className="h-8 w-8 text-latte-muted" strokeWidth={1.5} />
                                 <div className="text-center">
                                     <p className="font-sans text-xs font-semibold uppercase tracking-[0.2em] text-latte-ink">
-                                        Drop your PDF here
+                                        Drop your contract here
                                     </p>
-                                    <p className="mt-2 font-serif text-sm italic text-latte-subtext">or click to browse · max 15 MB</p>
+                                    <p className="mt-2 font-serif text-sm italic text-latte-subtext">PDF, scan or photo (PNG, JPG, WEBP) · max 15 MB, 30 pages</p>
                                 </div>
                             </>
                         )}
                     </div>
+
+                    <p className="mt-3 text-center font-sans text-xs text-latte-subtext">
+                        Files are deleted automatically after 24 hours.
+                    </p>
 
                     {error && (
                         <motion.div
@@ -252,7 +296,7 @@ export default function Workspace({ mode }) {
                     )}
 
                     <button
-                        onClick={upload}
+                        onClick={() => upload(file)}
                         disabled={!file || uploading}
                         className={`mt-8 flex items-center justify-center gap-2.5 rounded-none border-2 px-8 py-3.5
                             font-sans text-xs font-semibold uppercase tracking-[0.2em] text-latte-bg
@@ -263,8 +307,26 @@ export default function Workspace({ mode }) {
                         {uploading && (
                             <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-latte-bg/30 border-t-latte-bg" />
                         )}
-                        {uploading ? 'Analysing…' : 'Analyse document'}
+                        {uploading ? 'Uploading…' : 'Analyse document'}
                     </button>
+
+                    <div className="mt-6 border-t border-latte-muted pt-5">
+                        <p className="text-center font-serif text-sm italic text-latte-subtext">
+                            No contract at hand?
+                        </p>
+                        <div className="mt-3 flex flex-col gap-3 sm:flex-row">
+                            {SAMPLES.map((s) => (
+                                <button
+                                    key={s.file}
+                                    onClick={() => trySample(s.file)}
+                                    disabled={uploading}
+                                    className="flex-1 rounded-none border-2 border-latte-ink px-4 py-3 font-sans text-[10px] font-semibold uppercase tracking-[0.15em] text-latte-ink transition-colors duration-200 hover:bg-latte-ink hover:text-latte-bg disabled:cursor-not-allowed disabled:opacity-50"
+                                >
+                                    {s.label}
+                                </button>
+                            ))}
+                        </div>
+                    </div>
                 </div>
             </div>
         );
@@ -326,6 +388,8 @@ export default function Workspace({ mode }) {
                         }}
                         isProcessing={isProcessing}
                         title={title}
+                        ocr={ocr}
+                        progress={progress}
                     />
                 </div>
                 <div

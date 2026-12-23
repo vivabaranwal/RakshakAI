@@ -2,7 +2,7 @@ import { useState, useRef, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { MessageSquare, Send, X, Scale, User } from 'lucide-react';
 
-import { api, errorMessage } from '../lib/api';
+import { api, errorMessage, SLOW_REQUEST } from '../lib/api';
 import { useDocumentStore } from '../store/useDocumentStore';
 
 const SUGGESTIONS = [
@@ -17,6 +17,10 @@ const WELCOME = {
     content:
         "I'm your Rakshak AI legal assistant. Ask me anything about this document — I'll answer using Indian law and point you to the exact clause.",
 };
+
+// The model marks key phrases as **bold**. Everything else stays plain text.
+const withBold = (text) =>
+    text.split(/\*\*(.+?)\*\*/g).map((part, i) => (i % 2 ? <strong key={i}>{part}</strong> : part));
 
 export default function LegalAssistant() {
     const [isOpen, setIsOpen] = useState(false);
@@ -49,7 +53,7 @@ export default function LegalAssistant() {
         setIsLoading(true);
 
         try {
-            const { data } = await api.post(`/chat/${docId}`, { query });
+            const { data } = await api.post(`/chat/${docId}`, { query }, SLOW_REQUEST);
             setMessages((prev) => [
                 ...prev,
                 { role: 'assistant', content: data.answer, id: `a${nextId.current++}` },
@@ -139,7 +143,7 @@ export default function LegalAssistant() {
                                                     ? 'border-red-800 bg-red-100 text-red-900'
                                                     : 'border-latte-muted bg-latte-bg text-latte-text'}`}
                                     >
-                                        {m.content}
+                                        {m.role === 'user' ? m.content : withBold(m.content)}
                                     </div>
                                 </div>
                             ))}
@@ -184,6 +188,7 @@ export default function LegalAssistant() {
                                     ref={inputRef}
                                     rows={1}
                                     value={input}
+                                    maxLength={2000}
                                     onChange={(e) => setInput(e.target.value)}
                                     onKeyDown={onKeyDown}
                                     disabled={!ready || isLoading}
