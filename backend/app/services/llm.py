@@ -38,8 +38,8 @@ def _quota_wait(exc: APIStatusError):
 
 async def ask(messages: list, **options) -> str:
     """Return the model's reply. Raises AnalysisError on any failure."""
+    client = AsyncGroq(api_key=GROQ_API_KEY, timeout=LLM_TIMEOUT_SECONDS, max_retries=0)
     try:
-        client = AsyncGroq(api_key=GROQ_API_KEY, timeout=LLM_TIMEOUT_SECONDS, max_retries=0)
         for attempt in (1, 2):
             try:
                 response = await asyncio.wait_for(
@@ -73,6 +73,8 @@ async def ask(messages: list, **options) -> str:
         raise AnalysisError(
             "Could not reach the AI service. Please try again shortly.", "LLM_UNAVAILABLE"
         ) from exc
+    finally:
+        await client.close()
 
     try:
         content = response.choices[0].message.content

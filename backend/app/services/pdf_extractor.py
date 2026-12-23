@@ -61,10 +61,9 @@ def image_to_pdf(data: bytes) -> bytes:
             width, height = img.size
             if width * height > MAX_IMAGE_PIXELS:
                 raise Image.DecompressionBombError
-            # Lets JPEGs decode at reduced size, which keeps memory low.
-            img.draft("RGB", (MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
-            img = ImageOps.exif_transpose(img)
+            # Shrink before anything copies the image, to keep memory low.
             img.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
+            img = ImageOps.exif_transpose(img)
             if img.mode in ("RGBA", "LA", "P"):
                 rgba = img.convert("RGBA")
                 img = Image.new("RGB", rgba.size, "white")
@@ -77,6 +76,8 @@ def image_to_pdf(data: bytes) -> bytes:
             f"This image is too large. The limit is {MAX_IMAGE_PIXELS // 1_000_000} megapixels.",
             "FILE_TOO_LARGE",
         ) from exc
+    except MemoryError:
+        raise  # reported by the worker
     except Exception as exc:
         raise PdfReadError(
             "This image appears to be corrupted and could not be opened.", "UNREADABLE_IMAGE"
@@ -94,7 +95,6 @@ def image_to_pdf(data: bytes) -> bytes:
 
 
 def _text_blocks(page, page_num: int) -> list:
-    """Text blocks in displayed page coordinates, which is what pdf.js draws in."""
     blocks = []
     for b in page.get_text("dict").get("blocks", []):
         if b.get("type") != 0:  # 0 = text block
@@ -104,12 +104,12 @@ def _text_blocks(page, page_num: int) -> list:
         ).strip()
         if not text:
             continue
-        rect = (fitz.Rect(b["bbox"]) * page.rotation_matrix).normalize()
+        x1, y1, x2, y2 = b["bbox"]
         blocks.append({
             "text": text,
             "page": page_num,
             "bbox": {
-                "x1": rect.x0, "y1": rect.y0, "x2": rect.x1, "y2": rect.y1,
+                "x1": x1, "y1": y1, "x2": x2, "y2": y2,
                 "width": page.rect.width, "height": page.rect.height,
             },
         })
@@ -128,8 +128,11 @@ def extract_document(data: bytes, on_page=lambda number, total: None) -> dict:
     Extract text blocks with bounding boxes, using OCR on pages without real text.
 
     Coordinates are in PDF points, paired with the page size they were measured
-    against so the frontend can scale highlights to any zoom level. If a sideways
-    scan was turned upright, `pdf` holds the corrected file; otherwise it is None.
+    against so the frontend can scale highlights to any zoom level.
+
+    pdf.js misplaces highlights on pages with a rotation flag, so the rotation is
+    made part of the page content. `pdf` then holds the corrected file; otherwise
+    it is None.
     """
     doc = _open_pdf(data)
     try:
@@ -141,6 +144,9 @@ def extract_document(data: bytes, on_page=lambda number, total: None) -> dict:
             on_page(index + 1, total)
             try:
                 page = doc[index]
+                if page.rotation:
+                    page.remove_rotation()
+                    rotated = True
                 page_blocks = _text_blocks(page, index + 1)
                 scan = _is_scan(page, page_blocks)
             except Exception as exc:

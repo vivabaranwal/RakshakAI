@@ -52,7 +52,8 @@ def read_page(page, page_num: int) -> dict:
     img = _render(page)
     correction = _clockwise_correction(img)
     if correction in _TRANSPOSE:
-        page.set_rotation((page.rotation + correction) % 360)
+        page.set_rotation(correction)
+        page.remove_rotation()
         img = img.transpose(_TRANSPOSE[correction])
 
     try:

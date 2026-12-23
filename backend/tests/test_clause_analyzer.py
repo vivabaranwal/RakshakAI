@@ -52,6 +52,7 @@ def _groq_response(payload):
 def _patch_groq(response=None, side_effect=None):
     """Patch AsyncGroq so client.chat.completions.create is fully controlled."""
     client = SimpleNamespace(
+        close=AsyncMock(),
         chat=SimpleNamespace(
             completions=SimpleNamespace(
                 create=AsyncMock(return_value=response, side_effect=side_effect)

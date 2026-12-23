@@ -34,9 +34,16 @@ def test_text_layer_skips_ocr(monkeypatch):
     assert result["pdf"] is None
 
 
-def test_boxes_follow_page_rotation():
-    """pdf.js draws the rotated page, so boxes must be in rotated coordinates."""
-    box = extract_document(samples.text_pdf(rotation=90))["blocks"][0]["bbox"]
+def test_rotation_flag_becomes_part_of_the_page():
+    """pdf.js misplaces highlights on pages that carry a rotation flag."""
+    original = samples.text_pdf(rotation=90)
+    result = extract_document(original)
+    before = fitz.open(stream=original)[0]
+    after = fitz.open(stream=result["pdf"])[0]
+    assert after.rotation == 0
+    assert after.get_pixmap(dpi=40).samples == before.get_pixmap(dpi=40).samples
+
+    box = result["blocks"][0]["bbox"]
     assert (box["width"], box["height"]) == (pytest.approx(842, abs=1), pytest.approx(595, abs=1))
     # The first paragraph is at the top, which a clockwise turn moves to the right.
     assert box["x1"] > 700

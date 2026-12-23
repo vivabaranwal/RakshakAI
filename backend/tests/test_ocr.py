@@ -1,4 +1,5 @@
 """These need the Tesseract binary with eng and hin data. They run in the Docker image."""
+import fitz  # PyMuPDF
 import pytest
 
 from app.services import ocr
@@ -32,8 +33,13 @@ def test_sideways_scan_is_turned_upright(turn):
     block = _find(result, "SECURITY DEPOSIT")
     assert block["bbox"]["height"] > block["bbox"]["width"]
     assert block["bbox"]["y1"] < 120
-    # The stored PDF is corrected too, so the viewer shows it upright.
-    assert extract_document(result["pdf"])["pdf"] is None
+
+    # The stored PDF is corrected too, and the box fits what it shows.
+    corrected = fitz.open(stream=result["pdf"])[0]
+    assert corrected.rotation == 0
+    again = extract_document(result["pdf"])
+    assert again["pdf"] is None
+    assert _find(again, "SECURITY DEPOSIT")["bbox"] == pytest.approx(block["bbox"], abs=8)
 
 
 def test_photo_is_read():
