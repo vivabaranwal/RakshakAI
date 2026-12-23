@@ -1,22 +1,41 @@
-from sqlalchemy import Column, Integer, String, Float, Boolean, JSON, ForeignKey, DateTime, Text
-from sqlalchemy.orm import relationship
+import uuid
+from datetime import datetime, timezone
+
+from sqlalchemy import (
+    Column, Integer, String, Float, Boolean, JSON, ForeignKey, DateTime, Text, LargeBinary,
+)
+from sqlalchemy.orm import deferred, relationship
 from sqlalchemy.sql import func
 
 from .database import Base
 
 
+def new_public_id() -> str:
+    return uuid.uuid4().hex
+
+
+def _utcnow():
+    return datetime.now(timezone.utc)
+
+
 class Document(Base):
     __tablename__ = "documents"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True, index=True)  # internal only, never sent to clients
+    public_id = Column(String(32), unique=True, index=True, default=new_public_id)
     title = Column(String, index=True)
-    file_path = Column(String, nullable=True)
     mode = Column(String, default="Personal")           # Personal | Enterprise | Govt
     status = Column(String, default="PENDING")          # PENDING|PROCESSING|COMPLETED|FAILED
+    progress = Column(String, nullable=True)            # shown while PROCESSING
     error_message = Column(String, nullable=True)
     risk_score = Column(Float, default=0.0)
     analysis_summary = Column(String, nullable=True)
-    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    created_at = Column(DateTime(timezone=True), default=_utcnow, server_default=func.now())
+    ocr_pages = Column(Integer, default=0)
+    ocr_confidence = Column(Float, nullable=True)       # 0-100, average over OCR'd words
+    # Deferred so a status poll does not load the whole file.
+    pdf_bytes = deferred(Column(LargeBinary, nullable=True))
+    extracted_text = deferred(Column(Text, nullable=True))
 
     clauses = relationship(
         "Clause", back_populates="document", cascade="all, delete-orphan"
