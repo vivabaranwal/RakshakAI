@@ -1,6 +1,6 @@
 # 🛡️ Rakshak AI
 
-**Live demo:** LIVE_FRONTEND_URL (API: LIVE_API_URL)
+**Live demo:** https://rakshak-ai-five.vercel.app (API: https://rakshak-api-5p79.onrender.com/api/v1/health)
 
 **AI-powered legal contract analysis for India.**
 
